@@ -10,6 +10,9 @@ const copyFromWindow = require('copyFromWindow');
 const getType = require('getType');
 const getContainerVersion = require('getContainerVersion');
 const queryPermission = require('queryPermission');
+const isConsentGranted = require('isConsentGranted');
+const addConsentListener = require('addConsentListener');
+const templateStorage = require('templateStorage');
 
 /**
  * Billy Grace - Configuration Web Pixel Template
@@ -144,6 +147,81 @@ if (data.useSpaMode === true) {
   extraInitOptions.spa = true;
 }
 
+
+// The consent types the pixel knows, same names as Google Consent Mode
+const consentTypes = ['analytics_storage', 'ad_storage', 'ad_user_data', 'ad_personalization'];
+
+/**
+ * Reads the visitor's current consent state from Google Consent Mode
+ * NOTE: isConsentGranted also returns true for a type that was never set (e.g. no CMP in the container),
+ * which is why this is opt-in through the "Use Google Consent Mode" checkbox
+ * @return {Object} e.g. {source: 'gtm', analytics_storage: 'granted', ad_storage: 'denied', ...}
+ */
+function getConsentState() {
+  let consentState = {source: 'gtm'};
+  for (let i = 0; i < consentTypes.length; i++) {
+    consentState[consentTypes[i]] = isConsentGranted(consentTypes[i]) ? 'granted' : 'denied';
+  }
+  return consentState;
+}
+
+/**
+ * Sends a command to the pixel: directly to .process when the CDN bundle is loaded, otherwise through the queue
+ * @param {Array} args - e.g. ['consent', 'update', {analytics_storage: 'granted'}]
+ */
+function sendPixelCommand(args) {
+  const loadedProcessFunc = copyFromWindow(billyFunctionName + '.process');
+  if (loadedProcessFunc && getType(loadedProcessFunc) === 'function') {
+    callInWindow(billyFunctionName + '.process', args[0], args[1], args[2]);
+    return;
+  }
+
+  // Grab a copy (non reference) of the queue, add to it and overwrite the original
+  const queue = copyFromWindow(billyFunctionName + '.queue');
+  if (queue && getType(queue) === 'array') {
+    queue.push(args);
+    setInWindow(billyFunctionName + '.queue', queue, true);
+  } else {
+    setInWindow(billyFunctionName + '.queue', [args], true);
+  }
+}
+
+/**
+ * Passes a consent change (e.g. the visitor answers the banner after the page loaded) on to the pixel
+ * @param {String} consentType - e.g. 'analytics_storage'
+ * @param {Boolean} granted - the new state
+ */
+function onConsentChange(consentType, granted) {
+  let consentUpdate = {source: 'gtm'};
+  consentUpdate[consentType] = granted ? 'granted' : 'denied';
+  debugLog('Consent changed, updating the pixel: ' + JSON.stringify(consentUpdate));
+  sendPixelCommand(['consent', 'update', consentUpdate]);
+}
+
+/**
+ * Listens for consent changes, only once per page as this tag can fire more than once
+ */
+function addConsentListeners() {
+  const storageKey = billyFunctionName + '.consentListenersAdded';
+  if (templateStorage.getItem(storageKey)) {
+    debugLog('Consent listeners were already added on this page');
+    return;
+  }
+  templateStorage.setItem(storageKey, true);
+
+  for (let i = 0; i < consentTypes.length; i++) {
+    addConsentListener(consentTypes[i], onConsentChange);
+  }
+}
+
+// Only read consent when the implementer opted in, else the pixel keeps working as before (consent mode disabled)
+const consentState = data.useConsentMode ? getConsentState() : undefined;
+if (consentState) {
+  debugLog('Consent from Google Consent Mode: ' + JSON.stringify(consentState));
+  addConsentListeners();
+}
+
+
 // Check if the CDN bundle is already loaded (e.g. by the event tag)
 const processFunc = copyFromWindow(billyFunctionName + '.process');
 
@@ -151,7 +229,12 @@ const processFunc = copyFromWindow(billyFunctionName + '.process');
 // CDN already loaded: call .process directly, bypassing the stub
 if (processFunc && getType(processFunc) === 'function') {
   debugLog('CDN already loaded, calling .process directly');
-  
+
+  // Consent goes first, so init doesn't create a uid cookie for a visitor that declined
+  if (consentState) {
+    callInWindow(billyFunctionName + '.process', 'consent', 'default', consentState);
+  }
+
   // Setup the initialiazation with any given extra options
   callInWindow(billyFunctionName + '.process', 'init', billyPixId, extraInitOptions);
 
@@ -175,6 +258,11 @@ else {
   
   if (currentQueue && getType(currentQueue) === 'array') {
     debugLog('CDN not loaded yet, writing events to queue');
+
+    // Consent goes first, so init doesn't create a uid cookie for a visitor that declined
+    if (consentState) {
+      currentQueue.push(['consent', 'default', consentState]);
+    }
 
     // Add init and initial pageload event to the queue (if required)
     currentQueue.push(['init', billyPixId, extraInitOptions]);

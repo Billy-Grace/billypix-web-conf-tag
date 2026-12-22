@@ -56,6 +56,14 @@ ___TEMPLATE_PARAMETERS___
     ]
   },
   {
+    "type": "CHECKBOX",
+    "name": "useConsentMode",
+    "checkboxText": "Use Google Consent Mode",
+    "simpleValueType": true,
+    "defaultValue": false,
+    "help": "When enabled, the tag reads the visitor's consent choice from Google Consent Mode (set by your cookie banner / CMP) and passes it on to the Billy Grace pixel, also when the visitor changes it later on the page. If the visitor declines analytics_storage, the pixel still sends events, but without a user ID and without creating the user ID cookie.\n\nWhen using this option, leave \"Advanced Settings > Consent Settings > Additional Consent Checks\" on \"Not set\", otherwise the tag never runs for visitors that declined.\n\nOnly enable this when Google Consent Mode is set up in this container: if no consent state is set, Google Tag Manager reports every consent type as granted."
+  },
+  {
     "type": "GROUP",
     "name": "extraSettings",
     "displayName": "Extra Settings",
@@ -162,6 +170,9 @@ const copyFromWindow = require('copyFromWindow');
 const getType = require('getType');
 const getContainerVersion = require('getContainerVersion');
 const queryPermission = require('queryPermission');
+const isConsentGranted = require('isConsentGranted');
+const addConsentListener = require('addConsentListener');
+const templateStorage = require('templateStorage');
 
 /**
  * Billy Grace - Configuration Web Pixel Template
@@ -296,6 +307,81 @@ if (data.useSpaMode === true) {
   extraInitOptions.spa = true;
 }
 
+
+// The consent types the pixel knows, same names as Google Consent Mode
+const consentTypes = ['analytics_storage', 'ad_storage', 'ad_user_data', 'ad_personalization'];
+
+/**
+ * Reads the visitor's current consent state from Google Consent Mode
+ * NOTE: isConsentGranted also returns true for a type that was never set (e.g. no CMP in the container),
+ * which is why this is opt-in through the "Use Google Consent Mode" checkbox
+ * @return {Object} e.g. {source: 'gtm', analytics_storage: 'granted', ad_storage: 'denied', ...}
+ */
+function getConsentState() {
+  let consentState = {source: 'gtm'};
+  for (let i = 0; i < consentTypes.length; i++) {
+    consentState[consentTypes[i]] = isConsentGranted(consentTypes[i]) ? 'granted' : 'denied';
+  }
+  return consentState;
+}
+
+/**
+ * Sends a command to the pixel: directly to .process when the CDN bundle is loaded, otherwise through the queue
+ * @param {Array} args - e.g. ['consent', 'update', {analytics_storage: 'granted'}]
+ */
+function sendPixelCommand(args) {
+  const loadedProcessFunc = copyFromWindow(billyFunctionName + '.process');
+  if (loadedProcessFunc && getType(loadedProcessFunc) === 'function') {
+    callInWindow(billyFunctionName + '.process', args[0], args[1], args[2]);
+    return;
+  }
+
+  // Grab a copy (non reference) of the queue, add to it and overwrite the original
+  const queue = copyFromWindow(billyFunctionName + '.queue');
+  if (queue && getType(queue) === 'array') {
+    queue.push(args);
+    setInWindow(billyFunctionName + '.queue', queue, true);
+  } else {
+    setInWindow(billyFunctionName + '.queue', [args], true);
+  }
+}
+
+/**
+ * Passes a consent change (e.g. the visitor answers the banner after the page loaded) on to the pixel
+ * @param {String} consentType - e.g. 'analytics_storage'
+ * @param {Boolean} granted - the new state
+ */
+function onConsentChange(consentType, granted) {
+  let consentUpdate = {source: 'gtm'};
+  consentUpdate[consentType] = granted ? 'granted' : 'denied';
+  debugLog('Consent changed, updating the pixel: ' + JSON.stringify(consentUpdate));
+  sendPixelCommand(['consent', 'update', consentUpdate]);
+}
+
+/**
+ * Listens for consent changes, only once per page as this tag can fire more than once
+ */
+function addConsentListeners() {
+  const storageKey = billyFunctionName + '.consentListenersAdded';
+  if (templateStorage.getItem(storageKey)) {
+    debugLog('Consent listeners were already added on this page');
+    return;
+  }
+  templateStorage.setItem(storageKey, true);
+
+  for (let i = 0; i < consentTypes.length; i++) {
+    addConsentListener(consentTypes[i], onConsentChange);
+  }
+}
+
+// Only read consent when the implementer opted in, else the pixel keeps working as before (consent mode disabled)
+const consentState = data.useConsentMode ? getConsentState() : undefined;
+if (consentState) {
+  debugLog('Consent from Google Consent Mode: ' + JSON.stringify(consentState));
+  addConsentListeners();
+}
+
+
 // Check if the CDN bundle is already loaded (e.g. by the event tag)
 const processFunc = copyFromWindow(billyFunctionName + '.process');
 
@@ -303,7 +389,12 @@ const processFunc = copyFromWindow(billyFunctionName + '.process');
 // CDN already loaded: call .process directly, bypassing the stub
 if (processFunc && getType(processFunc) === 'function') {
   debugLog('CDN already loaded, calling .process directly');
-  
+
+  // Consent goes first, so init doesn't create a uid cookie for a visitor that declined
+  if (consentState) {
+    callInWindow(billyFunctionName + '.process', 'consent', 'default', consentState);
+  }
+
   // Setup the initialiazation with any given extra options
   callInWindow(billyFunctionName + '.process', 'init', billyPixId, extraInitOptions);
 
@@ -327,6 +418,11 @@ else {
   
   if (currentQueue && getType(currentQueue) === 'array') {
     debugLog('CDN not loaded yet, writing events to queue');
+
+    // Consent goes first, so init doesn't create a uid cookie for a visitor that declined
+    if (consentState) {
+      currentQueue.push(['consent', 'default', consentState]);
+    }
 
     // Add init and initial pageload event to the queue (if required)
     currentQueue.push(['init', billyPixId, extraInitOptions]);
@@ -749,6 +845,162 @@ ___WEB_PERMISSIONS___
       "param": []
     },
     "isRequired": true
+  },
+  {
+    "instance": {
+      "key": {
+        "publicId": "access_consent",
+        "versionId": "1"
+      },
+      "param": [
+        {
+          "key": "consentTypes",
+          "value": {
+            "type": 2,
+            "listItem": [
+              {
+                "type": 3,
+                "mapKey": [
+                  {
+                    "type": 1,
+                    "string": "consentType"
+                  },
+                  {
+                    "type": 1,
+                    "string": "read"
+                  },
+                  {
+                    "type": 1,
+                    "string": "write"
+                  }
+                ],
+                "mapValue": [
+                  {
+                    "type": 1,
+                    "string": "analytics_storage"
+                  },
+                  {
+                    "type": 8,
+                    "boolean": true
+                  },
+                  {
+                    "type": 8,
+                    "boolean": false
+                  }
+                ]
+              },
+              {
+                "type": 3,
+                "mapKey": [
+                  {
+                    "type": 1,
+                    "string": "consentType"
+                  },
+                  {
+                    "type": 1,
+                    "string": "read"
+                  },
+                  {
+                    "type": 1,
+                    "string": "write"
+                  }
+                ],
+                "mapValue": [
+                  {
+                    "type": 1,
+                    "string": "ad_storage"
+                  },
+                  {
+                    "type": 8,
+                    "boolean": true
+                  },
+                  {
+                    "type": 8,
+                    "boolean": false
+                  }
+                ]
+              },
+              {
+                "type": 3,
+                "mapKey": [
+                  {
+                    "type": 1,
+                    "string": "consentType"
+                  },
+                  {
+                    "type": 1,
+                    "string": "read"
+                  },
+                  {
+                    "type": 1,
+                    "string": "write"
+                  }
+                ],
+                "mapValue": [
+                  {
+                    "type": 1,
+                    "string": "ad_user_data"
+                  },
+                  {
+                    "type": 8,
+                    "boolean": true
+                  },
+                  {
+                    "type": 8,
+                    "boolean": false
+                  }
+                ]
+              },
+              {
+                "type": 3,
+                "mapKey": [
+                  {
+                    "type": 1,
+                    "string": "consentType"
+                  },
+                  {
+                    "type": 1,
+                    "string": "read"
+                  },
+                  {
+                    "type": 1,
+                    "string": "write"
+                  }
+                ],
+                "mapValue": [
+                  {
+                    "type": 1,
+                    "string": "ad_personalization"
+                  },
+                  {
+                    "type": 8,
+                    "boolean": true
+                  },
+                  {
+                    "type": 8,
+                    "boolean": false
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "clientAnnotations": {
+      "isEditedByUser": true
+    },
+    "isRequired": true
+  },
+  {
+    "instance": {
+      "key": {
+        "publicId": "access_template_storage",
+        "versionId": "1"
+      },
+      "param": []
+    },
+    "isRequired": true
   }
 ]
 
@@ -777,17 +1029,128 @@ scenarios:
 
     // Verify that the tag fails
     assertApi('gtmOnFailure').wasCalled();
+- name: consent_mode_off_sends_no_consent
+  code: |-
+    // Checkbox off (default for existing tags): behaves exactly like before
+    mockData.useConsentMode = false;
+    runCode(mockData);
+
+    const queue = fakeWindow['StagBillyPix.queue'];
+    assertThat(queue[0][0]).isEqualTo('init');
+    assertThat(queue[1]).isEqualTo(['event', 'pageload']);
+    assertThat(queue.length).isEqualTo(2);
+    assertApi('isConsentGranted').wasNotCalled();
+    assertApi('addConsentListener').wasNotCalled();
+- name: consent_queued_before_init
+  code: |-
+    // Visitor declined analytics, accepted ads; CDN bundle not loaded yet
+    consent.analytics_storage = false;
+    consent.ad_storage = true;
+    runCode(mockData);
+
+    const queue = fakeWindow['StagBillyPix.queue'];
+    assertThat(queue[0]).isEqualTo(['consent', 'default', {
+      source: 'gtm',
+      analytics_storage: 'denied',
+      ad_storage: 'granted',
+      ad_user_data: 'denied',
+      ad_personalization: 'denied'
+    }]);
+    assertThat(queue[1][0]).isEqualTo('init');
+    assertThat(queue[2]).isEqualTo(['event', 'pageload']);
+    assertApi('injectScript').wasCalled();
+- name: consent_sent_before_init_when_cdn_loaded
+  code: |-
+    // CDN bundle already loaded (e.g. by the event tag), everything granted
+    fakeWindow['StagBillyPix'] = function() {};
+    fakeWindow['StagBillyPix.process'] = function() {};
+    consent.analytics_storage = true;
+    consent.ad_storage = true;
+    consent.ad_user_data = true;
+    consent.ad_personalization = true;
+    runCode(mockData);
+
+    assertThat(processCalls[0]).isEqualTo(['StagBillyPix.process', 'consent', 'default', {
+      source: 'gtm',
+      analytics_storage: 'granted',
+      ad_storage: 'granted',
+      ad_user_data: 'granted',
+      ad_personalization: 'granted'
+    }]);
+    assertThat(processCalls[1][1]).isEqualTo('init');
+    assertThat(processCalls[2][1]).isEqualTo('event');
+    assertApi('injectScript').wasNotCalled();
+- name: consent_change_after_page_load_updates_pixel
+  code: |-
+    // Visitor declined at first, the CDN bundle loads, then the visitor accepts analytics
+    runCode(mockData);
+    fakeWindow['StagBillyPix.process'] = function() {};
+
+    let analyticsListener;
+    for (let i = 0; i < consentListeners.length; i++) {
+      if (consentListeners[i].type === 'analytics_storage') analyticsListener = consentListeners[i].listener;
+    }
+    analyticsListener('analytics_storage', true);
+
+    assertThat(processCalls[0]).isEqualTo(['StagBillyPix.process', 'consent', 'update', {
+      source: 'gtm',
+      analytics_storage: 'granted'
+    }]);
+- name: consent_listeners_added_once_per_page
+  code: |-
+    // The tag can fire more than once on a page, listeners should only be added the first time
+    runCode(mockData);
+    runCode(mockData);
+
+    assertThat(consentListeners.length).isEqualTo(4);
 setup: |-
   // Usefull imports for tests
   const log = require('logToConsole');
+
+  // Template storage lives for the whole test run (on a site: for the page), so reset it per scenario
+  const templateStorage = require('templateStorage');
+  templateStorage.clear();
 
   let mockData = {
     "isDebug": true,
     "useStaging": true,
     "trackingID": "ID-XX-XXX",
+    "useConsentMode": true,
+    "noPageloadEvent": false,
     "gtmTagId": 2147483646,
     "gtmEventId": 1
   };
+
+  // Fake window, so tests can check what the tag writes (e.g. the queue)
+  let fakeWindow = {};
+  mock('setInWindow', (key, value) => {
+    fakeWindow[key] = value;
+    return true;
+  });
+  mock('copyFromWindow', (key) => fakeWindow[key]);
+
+  // Don't load the real bundle: it would look for its function on the real window (which is faked above) and throw
+  mock('injectScript', (url, onSuccess, onFailure) => onSuccess());
+
+  // Records calls to the pixel's .process (when the CDN bundle is loaded)
+  let processCalls = [];
+  mock('callInWindow', (fnName, arg1, arg2, arg3) => {
+    processCalls.push([fnName, arg1, arg2, arg3]);
+  });
+
+  // Consent state per type (false = denied), and the listeners the tag adds
+  let consent = {
+    analytics_storage: false,
+    ad_storage: false,
+    ad_user_data: false,
+    ad_personalization: false
+  };
+  mock('isConsentGranted', (consentType) => consent[consentType]);
+
+  let consentListeners = [];
+  mock('addConsentListener', (consentType, listener) => {
+    consentListeners.push({type: consentType, listener: listener});
+  });
 
 
 ___NOTES___
