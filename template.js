@@ -140,6 +140,9 @@ let extraInitOptions = {debug: isGtmDebugSession};
 if (getType(data.overrideCookiedomain) !== 'undefined') {
   extraInitOptions.cookie_domain = data.overrideCookiedomain;
 }
+if (data.useSpaMode === true) {
+  extraInitOptions.spa = true;
+}
 
 // Check if the CDN bundle is already loaded (e.g. by the event tag)
 const processFunc = copyFromWindow(billyFunctionName + '.process');
