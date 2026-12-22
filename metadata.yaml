@@ -1,6 +1,9 @@
 homepage: "https://www.billygrace.com"
 documentation: "https://help.billygrace.com/en/"
 versions:
+  - sha: aa3658269952e4f9ec538145b22531662f31adb4
+    changeNotes: |2
+      * Added support for bypassing duplicate pageload check for SPAs
   - sha: bad170dbc91873667b02fe20b6304ac6d71313c3
     changeNotes: |2
       * Re-ordered main logic to account for sequencing issues
